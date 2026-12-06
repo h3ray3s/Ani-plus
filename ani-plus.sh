@@ -4,7 +4,7 @@
 # Based on ani-cli by pystardust (v5.1.5)
 # ============================================================
 
-version_number="1.0.0"
+version_number="1.1.0"
 
 # ============ UI ============
 
@@ -37,6 +37,7 @@ nth() {
 
 die() { printf "\33[2K\r\033[1;31m%s\033[0m\n" "$*" >&2; exit 1; }
 info() { printf "\33[2K\r\033[1;34m%s\033[0m\n" "$*"; }
+warn() { printf "\33[2K\r\033[1;33m%s\033[0m\n" "$*" >&2; }
 
 help_info() {
     printf "
@@ -65,6 +66,8 @@ help_info() {
       --show-download-dir   Show current config
       --reset-config        Reset saved config to defaults
       --dl, --download      Single-episode download mode
+      (batch download asks which language/track to fetch: sub, dub, ...
+       --dub only changes which one is preselected)
 
     Misc:
       -D, --delete          Delete history
@@ -177,7 +180,7 @@ hianime_episodes() {
 hianime_m3u8() {
     _ep_id=$(printf "%s" "$episode_maps" | sed -nE "s|^([0-9]+)\t${1}$|\1|p")
     _servers="$(hianime_curl "$(printf "$servers_api" "$_ep_id")" | sed 's|\\"|"|g; s|server-item|\nserver-item|g')"
-    _hash="$(printf "%s\n" "$_servers" | sed -nE 's|.*data-type="'"$2"'".*data-server-name="ZokoAnime".*data-hash="([^"]*)".*|\1|p' | head -n 1)"
+    _hash="$(printf "%s\n" "$_servers" | sed -nE 's|.*data-type="'"$2"'".*data-server-name="'"$server_name"'".*data-hash="([^"]*)".*|\1|p' | head -n 1)"
     _embed="$(b64_decode "$_hash")"
     [ -z "$_embed" ] && return 1
     refr="$(printf "%s" "$_embed" | sed -E 's|^(https?://[^/]*).*|\1/|')"
@@ -190,6 +193,15 @@ hianime_m3u8() {
     sub_link="$(printf "%s" "$_json" | sed 's|.*"subtitles":\[||; s|}\].*||; s|},{|}\n{|g' | grep -m 1 '"default":true' | sed -nE 's|.*"src":"([^"]*)".*|\1|p')"
     links="$(hianime_curl "$_m3u8_master" -e "$refr" | sed 's|^#EXT-X-STREAM.*x||g; s|,.*|p|g; /^#/d; $!N; s|\n| >|;/EXT-X-I-FRAME/d' | sed "\|>https*://|!s|>|>${_m3u8_master%/*}/|" | sort -g -r -s)"
     [ -n "$links" ]
+}
+
+# Lists every audio/sub option (the data-type values) the site offers for episode $1,
+# as "type<TAB>server" lines. Used by the batch downloader to build its language menu.
+hianime_server_types() {
+    _ep_id=$(printf "%s" "$episode_maps" | sed -nE "s|^([0-9]+)\t${1}$|\1|p")
+    [ -z "$_ep_id" ] && return 1
+    hianime_curl "$(printf "$servers_api" "$_ep_id")" | sed 's|\\"|"|g; s|server-item|\nserver-item|g' |
+        sed -nE 's|.*data-type="([^"]*)".*data-server-name="([^"]*)".*|\1\t\2|p' | awk '!seen[$0]++'
 }
 
 select_quality() {
@@ -284,7 +296,7 @@ download() {
     _name="$(printf "%s" "$2" | tr '<>:"/\\|?*' '_')"
     [ -n "$sub_link" ] && $curl_exe -sL -A "$agent" -e "$refr" --max-time 10 $cipher_flag "$sub_link" -o "$download_dir/$_name.vtt"
     command -v "yt-dlp" >/dev/null && yt-dlp --referer "$refr" "$1" --no-skip-unavailable-fragments --fragment-retries infinite -N 16 -o "$download_dir/$_name.mp4" $3 && return 0
-    ffmpeg -extension_picky 0 -referer "$refr" -loglevel error -stats -i "$1" -c copy "$download_dir/$_name.mp4" $3
+    ffmpeg -nostdin -extension_picky 0 -referer "$refr" -loglevel error -stats -i "$1" -c copy "$download_dir/$_name.mp4" $3
 }
 
 android_mpv() {
@@ -373,7 +385,7 @@ dl_resume_from() {
     _last=0
     if [ -d "$_folder" ]; then
         _last=$(find "$_folder" -type f \( -name "*.mp4" -o -name "*.mkv" -o -name "*.webm" \) 2>/dev/null |
-            grep -oE '[0-9]+[^0-9]*\.[a-zA-Z0-9]+$' | grep -oE '[0-9]+' | sort -n | tail -n 1)
+            grep -oE '[0-9]+[^0-9]*\.[a-zA-Z0-9]+$' | grep -oE '^[0-9]+' | sort -n | tail -n 1)
     fi
     [ -z "$_last" ] && _last=0
     printf "%s" "$_last"
@@ -381,6 +393,34 @@ dl_resume_from() {
 
 dl_quality_menu() {
     printf "best\n1080p\n720p\n480p\n360p\n240p" | nth "Quality: " "" "$menu_extra_flags"
+}
+
+# $1 = newline-separated list of available types.
+# The current $mode (from --dub / ANI_CLI_MODE) is listed first if the anime has it,
+# so it is the preselected entry.
+dl_lang_menu() {
+    { printf "%s\n" "$1" | grep -Fx "$mode"; printf "%s\n" "$1" | grep -Fxv "$mode"; } |
+        nth "Language: " "" "$menu_extra_flags"
+}
+
+# Asks the site which audio/sub options exist for this anime (probing its first
+# episode), lets the user pick one, and leaves the result in $_lang.
+dl_pick_lang() {
+    _all=$(hianime_server_types "$(printf "%s\n" "$ep_list" | head -n 1)")
+    _types=$(printf "%s\n" "$_all" | awk -F'\t' -v s="$server_name" 'NF && $2==s {print $1}')
+    _others=$(printf "%s\n" "$_all" | awk -F'\t' -v s="$server_name" 'NF && $2!=s {print $1" ("$2")"}' | paste -sd, - | sed 's/,/, /g')
+    if [ -z "$_types" ]; then
+        warn "Could not read the language list, offering sub/dub."
+        _types=$(printf "sub\ndub")
+    fi
+    [ -n "$_others" ] && warn "Also listed on other servers (not supported by this script): $_others"
+    if [ "$(printf "%s\n" "$_types" | wc -l | tr -d '[:space:]')" -eq 1 ]; then
+        info "Only one language option available: $_types"
+    else
+        info "Available languages: $(printf "%s\n" "$_types" | paste -sd, - | sed 's/,/, /g')"
+    fi
+    _lang=$(dl_lang_menu "$_types")
+    [ -z "$_lang" ] && _lang=$(printf "%s\n" "$_types" | head -n 1)
 }
 
 dl_save_config() {
@@ -392,15 +432,20 @@ dl_save_config() {
 }
 
 dl_batch_anime() {
+    dl_pick_lang
+
     _animedir=$(printf "%s" "$anime_title" | sed 's/[^A-Za-z0-9 _.-]//g')
+    # every non-sub language gets its own folder so the resume logic never mixes them
+    [ "$_lang" != "sub" ] && _animedir="$_animedir ($(printf "%s" "$_lang" | sed 's/[^A-Za-z0-9_-]//g'))"
     _target="$download_dir/$_animedir"
 
     _last_ep=$(dl_resume_from "$_target")
     _next_ep=$((_last_ep + 1))
 
     printf "\n"
-    printf "Anime:   %s\n" "$anime_title"
-    printf "Folder:  %s\n" "$_target"
+    printf "Anime:    %s\n" "$anime_title"
+    printf "Language: %s\n" "$_lang"
+    printf "Folder:   %s\n" "$_target"
     printf "Episodes available: %s\n" "$(printf "%s\n" "$ep_list" | wc -l)"
     if [ "$_last_ep" -gt 0 ]; then
         printf "Local progress: up to episode %s\n" "$_last_ep"
@@ -413,19 +458,21 @@ dl_batch_anime() {
         printf "Enter range (e.g. 1-17), or 'all': "
     fi
     read -r _range
+    _range="${_range// /}"
 
-    if [ "${_range,,}" = "all" ]; then
-        _range="$_next_ep-9999"
-    else
-        if [[ "$_range" =~ ^([0-9]+)-([0-9]+)$ ]]; then
+    case "${_range,,}" in
+        "" | all) _range="$_next_ep-9999" ;;
+        *)
+            [[ "$_range" =~ ^[0-9]+$ ]] && _range="$_range-$_range"
+            [[ "$_range" =~ ^([0-9]+)-([0-9]+)$ ]] || die "Invalid range '$_range' (use e.g. 1-12, 5 or all)"
             _start_req="${BASH_REMATCH[1]}"
             _end_req="${BASH_REMATCH[2]}"
             if [ "$_start_req" -le "$_last_ep" ] && [ "$_end_req" -ge "$_next_ep" ]; then
                 printf "Adjusting range %s to %s-%s to skip existing files.\n" "$_range" "$_next_ep" "$_end_req"
                 _range="$_next_ep-$_end_req"
             fi
-        fi
-    fi
+            ;;
+    esac
 
     printf "\n"
     _qual=$(dl_quality_menu)
@@ -437,29 +484,48 @@ dl_batch_anime() {
 
     mkdir -p "$_target"
 
-    _old_dir="$download_dir"
-    download_dir="$_target"
-    _old_quality="$quality"
-    quality="$_qual"
+    _old_dir="$download_dir";   download_dir="$_target"
+    _old_quality="$quality";    quality="$_qual"
+    _old_mode="$mode";          mode="$_lang"
+    _stopped=""
 
     printf "\n"
-    printf "%s\n" "$ep_list" | while IFS= read -r _ep; do
+    # the episode list is read from fd 3 so downloaders can never swallow it via stdin
+    while IFS= read -r _ep <&3; do
         _n=$(printf "%s" "$_ep" | grep -oE '^[0-9]+')
         [ -z "$_n" ] && continue
         [ "$_n" -lt "$_ep_start" ] 2>/dev/null && continue
         [ "$_n" -gt "$_ep_end" ] 2>/dev/null && continue
 
         ep_no="$_ep"
-        info "Downloading $anime_title Episode $_ep..."
-        get_video_link
+        unset video_link
+        info "Downloading $anime_title Episode $_ep ($mode)..."
+
+        if ! hianime_m3u8 "$ep_no" "$mode"; then
+            warn "No '$mode' source for episode $ep_no, stopping here. Re-run later to resume."
+            _stopped="$ep_no"
+            break
+        fi
+        select_quality "$quality"
+        if [ -z "$video_link" ]; then
+            warn "No valid link for episode $ep_no, stopping here."
+            _stopped="$ep_no"
+            break
+        fi
+
         download "$video_link" "${anime_title} Episode ${ep_no}" ""
-    done
+    done 3< <(printf "%s\n" "$ep_list")
 
     download_dir="$_old_dir"
     quality="$_old_quality"
+    mode="$_old_mode"
 
     printf "\n"
-    info "Download complete: $anime_title"
+    if [ -n "$_stopped" ]; then
+        info "Stopped at episode $_stopped: $anime_title ($_lang)"
+    else
+        info "Download finished: $anime_title ($_lang)"
+    fi
 }
 
 # ============ MAIN ============
@@ -468,6 +534,7 @@ base_api="https://hianime.at"
 search_api="${base_api}/search?keyword=%s"
 episodes_api="${base_api}/api/theme/episode/list/%s"
 servers_api="${base_api}/api/theme/episode/servers?episodeId=%s"
+server_name="ZokoAnime"
 ciphers='ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256:ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384:ECDHE-ECDSA-CHACHA20-POLY1305:ECDHE-RSA-CHACHA20-POLY1305'
 tls13_ciphers='TLS_AES_128_GCM_SHA256:TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256'
 agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
